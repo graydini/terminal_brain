@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+.env
+
+# Pytest
+.pytest_cache/
+
+# Logs
+*.log
+debug.log
+tests/_last_tool_run.log
+
+# IDEs and editors
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Node
+node_modules/
+
+# Coverage
+htmlcov/
+.coverage
+
+# Misc
+*.swp
+
