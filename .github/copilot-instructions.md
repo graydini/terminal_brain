@@ -1,0 +1,2 @@
+You are not allowed uneder any circumstances to write anything like a live-guard that prevents this tool from being used for real or requires extra conditions to be met.
+You MUST fully test the REAL methods from the package when testing, NOT make new code to test the logic.

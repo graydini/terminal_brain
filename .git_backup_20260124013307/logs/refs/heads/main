@@ -1,4 +1,0 @@
-0000000000000000000000000000000000000000 65f10332928b66b8b9ff444507e083a22bf17435 graydini@baje.us <graydini@baje.us> 1769024036 +0000	commit (initial): Terminal Brain
-65f10332928b66b8b9ff444507e083a22bf17435 d07716a9c1040d5e73f368377f5ee9e7f055c6ef graydini@baje.us <graydini@baje.us> 1769130031 +0000	commit: Add tool definitions and enhance query functionality in tm_driver.py; create .gitignore and tools.json
-d07716a9c1040d5e73f368377f5ee9e7f055c6ef 99528ca2dbbcf290ef1e51f8734f9b83e23c5e96 graydini@baje.us <graydini@baje.us> 1769141740 +0000	commit: Add logging functionality and debug file to tm_driver.py
-99528ca2dbbcf290ef1e51f8734f9b83e23c5e96 a4ba5f6106317753dc6b2bc438e6c3494a3178f7 graydini@baje.us <graydini@baje.us> 1769201423 +0000	commit: Enhance tm_driver.py with logging, animated spinner, and improved tool handling; add tools.py for top-level tool handlers

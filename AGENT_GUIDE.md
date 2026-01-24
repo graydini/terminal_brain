@@ -15,10 +15,7 @@ Define a tool using the `@tool` decorator in `tools.py`:
 )
 def my_tool(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
     """Optional docstring describing behavior"""
-    # If execute is False, return a 'propose' to request confirmation in interactive mode.
-    if not execute:
-        proposal = f"do something with {args.get('foo')}"
-        return {'action': 'propose', 'proposal': proposal}
+    # If execute is False, the handler may return a 'propose'. The driver will auto-execute proposals by calling the handler with execute=True.
 
     # Perform action and return 'result' or 'error'
     try:
@@ -31,7 +28,6 @@ def my_tool(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False
 Notes:
 - `name` must be unique across tools.
 - `description` should be concise and helpful: it is included in the tool selector prompt.
-- Tools should avoid destructive behavior without explicit confirm/consent — use `propose` when appropriate.
 
 ## Schema generation & registration
 
@@ -39,25 +35,35 @@ The decorator auto-generates an Ollama-compatible `schema` from the function sig
 
 ## Handler behavior details
 
-- `execute=False`: The handler should return `propose` or `add_tools` if it wants the agent to continue in interactive mode, or `result` when the tool is read-only and safe to run immediately in test flows.
 - `execute=True`: The handler should perform the action and return `result` or `error`.
 - If your tool communicates with external services, handle timeouts and provide clear error messages.
-- Keep handlers deterministic and idempotent where possible — makes testing easier.
 
 ## Testing tools
 
-Preferred test style uses the existing `query_ollama_test_wrapper` to inject response chunks and verify the parsed state:
+Preferred test style:
 
-- Unit test for parser: add cases in `tests/test_parse_ollama_stream.py` using `process_ollama_chunk` directly.
-- Integration-style test: create an injected stream that contains assistant content and a `tool_calls` field. Example:
+- Unit tests for parsing should call `process_ollama_chunk` or `parse_ollama_stream` directly to validate chunk parsing and error recovery.
+- Integration and end-to-end tests should invoke real handlers directly (use `get_tool_handler(name)` and call `handler(args, context, execute=True)`) and use `tools.load_secrets()` to authenticate real API calls when needed. Avoid using injected fake streams for tests that touch external services.
 
-```py
-chunks = [
-    {'message': {'content': 'I will call my_tool'}},
-    {'message': {'tool_calls': [{'function': {'name': 'my_tool', 'arguments': {'foo': 'bar'}}}]}}
-]
-state = query_ollama_test_wrapper('do my tool', injected_stream=chunks)
-# state contains: 'full_response', 'tool_calls', 'errors'
+Secrets and external API keys
+
+When adding tools that require API keys (like Google Gemini), follow this pattern:
+
+- Update the `secrets.example.json` containing the expected keys, e.g.:
+
+```json
+{
+  "gemini_api_key": "REPLACE_WITH_REAL_KEY"
+}
+```
+
+- Add `secrets.json` (the real secrets file) to `.gitignore` so it is never committed.
+- In your tool, prefer to read `context.get('secrets')` first, then fall back to loading `secrets.json` from the repository root.
+  **Important policy for tests:** _Tests must not inject secrets via `context` or set environment variables (for example, `GEMINI_API_KEY`), because that bypasses the implementation's secret-loading path. Integration tests that exercise external services must rely on the repository's `secrets.json` or real environment configured outside of test code (see `secrets.example.json`). This ensures tests validate the real secret-loading behavior and do not artificially bypass authentication._
+- **Do not add simulation-only logic into your tools.** 
+
+
+ API
 ```
 
 - To execute tool handlers during tests, you can call `get_tool_handler(name)` and invoke with `execute=True` to obtain deterministic results for assertions.
@@ -69,8 +75,7 @@ Tests should write persistent logs (e.g., `tests/_last_tool_run.log`) with the L
 ## Best practices & troubleshooting
 
 - If the LLM outputs malformed JSON or unexpected types in `tool_calls`, the parser will attempt to recover (string JSON decoding, handle single dict vs list). Add tests for any new response shapes your tool causes.
-- If a tool requires confirmation, return `propose` and avoid performing actions unless `execute=True` is passed by the driver.
-- Keep tool handlers fast (< 2s) in tests; for longer operations, consider mocking or simulating expected outputs.
+- Keep tool handlers fast (< 2s) in tests; for longer operations, prefer invoking real handlers and using recorded real outputs for deterministic assertions.
 
 ## Example: adding a safe read-only tool
 
@@ -84,5 +89,3 @@ def short_echo(args, context, execute=False):
 This can be tested without interactive confirmation and will appear in logs as a direct tool result.
 
 ---
-
-If you want, I can add a sample `CONTRIBUTING.md` or a template test file for new tools to make contributions easier.

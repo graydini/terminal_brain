@@ -16,6 +16,11 @@ venv/
 debug.log
 tests/_last_tool_run.log
 
+# Secrets
+secrets.json
+.env.secrets
+
+
 # IDEs and editors
 .vscode/
 .idea/
