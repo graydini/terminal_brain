@@ -376,6 +376,198 @@ def duckduckgo_search(args: Dict[str, Any], context: Dict[str, Any], execute: bo
         return {'action': 'error', 'message': f'duckduckgo-search error: {e}'}
 
 
+@tool(
+    name="puppeteer_run",
+    description="Run simple Puppeteer actions for complex interactions with rendered webpages via Node.js (screenshot, extract text/html, evaluate script).",
+    parameters={
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "The URL to navigate to."},
+            "action": {"type": "string", "description": "Action to perform: 'screenshot', 'text', 'html', or 'evaluate'."},
+            "selector": {"type": "string", "description": "CSS selector used for 'text' or 'html' actions."},
+            "path": {"type": "string", "description": "Filesystem path for saving screenshots (used with 'screenshot')."},
+            "script": {"type": "string", "description": "JS function string to evaluate when action is 'evaluate' (e.g. '() => document.title')."},
+            "headless": {"type": "boolean", "description": "Run browser in headless mode (default true)."},
+            "viewport": {"type": "object", "description": "Viewport dict with 'width' and 'height'."},
+            "timeout": {"type": "integer", "description": "Timeout in seconds for navigation (default 30)."}
+        },
+        "required": ["action"]
+    },
+    examples=[
+        # Multi-line example text that is explicit for simpler LLMs to parse
+        (
+            "puppeteer_run({\n"
+            "  'url': 'https://example.com',\n"
+            "  'action': 'text',\n"
+            "  'selector': 'h1'\n"
+            "})\n\n"
+            "Explanation: Navigate to https://example.com and extract innerText of the first <h1>.\n"
+            "Keys: 'url' = webpage to open, 'action' = what to do ('text'|'html'|'screenshot'|'evaluate'),\n"
+            "'selector' = CSS selector when extracting text or html. Provide 'path' when taking a screenshot.\n"
+            "When 'execute' is False, the tool returns a proposed command summary. When 'execute' is True, Node.js and the npm package 'puppeteer' must be installed.\n"
+        ),
+        (
+            "puppeteer_run({\n"
+            "  'url': 'https://example.com',\n"
+            "  'action': 'evaluate',\n"
+            "  'script': \"() => document.title\"\n"
+            "})\n\n"
+            "Explanation: Run a small JS function inside the page and return the result. Use 'evaluate' for arbitrary DOM queries and transformations.\n"
+        ),
+        (
+            "puppeteer_run({\n"
+            "  'url': 'https://example.com',\n"
+            "  'action': 'evaluate',\n"
+            "  'script': \"() => Array.from(document.querySelectorAll('video')).map(v => ({src: v.currentSrc || v.src, sources: Array.from(v.querySelectorAll('source')).map(s => s.src), poster: v.poster}))\"\n"
+            "})\n\n"
+            "Explanation: Find all <video> elements and return their currentSrc, any nested <source> URLs, and poster images. Use this to locate explicit stream URLs embedded in the DOM.\n"
+        ),
+        (
+            "puppeteer_run({\n"
+            "  'url': 'https://example.com',\n"
+            "  'action': 'evaluate',\n"
+            "  'script': \"() => Array.from(document.querySelectorAll('img')).filter(i => i.src).map(i => ({src: i.src, alt: i.alt, width: i.naturalWidth, height: i.naturalHeight}))\"\n"
+            "})\n\n"
+            "Explanation: Return all images with their src and attributes. Modify the filter to locate images by substring, alt text, or size (e.g., thumbnails vs full-size images).\n"
+        ),
+        (
+            "puppeteer_run({\n"
+            "  'url': 'https://example.com',\n"
+            "  'action': 'evaluate',\n"
+            "  'script': \"() => { const v = document.querySelector('video'); if(!v) return null; const c = document.createElement('canvas'); c.width = v.videoWidth || 640; c.height = v.videoHeight || 360; c.getContext('2d').drawImage(v,0,0); return c.toDataURL('image/png'); }\"\n"
+            "})\n\n"
+            "Explanation: Capture a single frame from the first <video> element as a PNG data URL. Useful when the video uses blob URLs or MediaStreams where a direct URL is not available.\n"
+        )
+    ],
+    usage=(
+        "Use this tool to perform headless browser actions via Puppeteer. Steps:\n"
+        "1) Call with execute=False to get a concise proposal (safe for planning).\n"
+        "2) If approved, call again with execute=True to actually run the action.\n"
+        "3) If Node.js or 'puppeteer' is absent, the tool returns a clear error message explaining how to install them (e.g., 'npm install puppeteer').\n"
+        "4) For extracting video or image information: prefer 'evaluate' with a small JS function string. Examples above show exact script strings to:\n"
+        "   - List <video> elements and their current sources and nested <source> URLs.\n"
+        "   - List <img> elements with src and size attributes (use filter predicates to find specific images).\n"
+        "   - Capture a single frame from a <video> as a data URL (works even for blob or MediaStream-based video).\n"
+        "Notes: Some streams are not exposed as plain URLs (they may be blob: or MediaStream objects); in those cases capture a snapshot via a canvas (see examples) or inspect network requests separately if necessary.\n"
+    )
+)
+def puppeteer_run(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    """Run Puppeteer via a small Node runner.
+
+    This tool requires a Node.js runtime and the package 'puppeteer' installed in the environment
+    (install with: `npm install puppeteer`). It communicates with a Node script `node_tools/puppeteer_runner.js`
+    which reads a JSON payload from stdin and performs the requested action, returning JSON.
+
+    Example workflows for a simple LLM:
+    - Extract text: `puppeteer_run({'url':'https://example.com','action':'text','selector':'h1'})`
+    - Screenshot: `puppeteer_run({'url':'https://example.com','action':'screenshot','path':'/tmp/s.png'})`
+    - Evaluate title: `puppeteer_run({'url':'https://example.com','action':'evaluate','script':'() => document.title'})`
+    - Find video sources: `puppeteer_run({'url':'https://example.com','action':'evaluate','script': "() => Array.from(document.querySelectorAll('video')).map(v => ({src: v.currentSrc || v.src, sources: Array.from(v.querySelectorAll('source')).map(s => s.src), poster: v.poster}))"})`
+    - List images: `puppeteer_run({'url':'https://example.com','action':'evaluate','script': "() => Array.from(document.querySelectorAll('img')).filter(i => i.src).map(i => ({src: i.src, alt: i.alt, width: i.naturalWidth, height: i.naturalHeight}))"})`
+    - Capture a video frame (data URL): `puppeteer_run({'url':'https://example.com','action':'evaluate','script': "() => { const v = document.querySelector('video'); if(!v) return null; const c = document.createElement('canvas'); c.width=v.videoWidth||640; c.height=v.videoHeight||360; c.getContext('2d').drawImage(v,0,0); return c.toDataURL('image/png'); }"})`
+
+    The examples in the decorator give exact payload forms so simpler agents can construct correct calls.
+    """
+    action = (args.get('action') or '').strip().lower()
+    if not action:
+        return {'action': 'error', 'message': "No action provided. Use 'screenshot', 'text', 'html', or 'evaluate'."}
+
+    # Build a short proposal for planning phases
+    if not execute:
+        proposal = f"puppeteer: action={action} url={args.get('url','(none)')} selector={args.get('selector','(none)')} headless={args.get('headless', True)}"
+        return {'action': 'propose', 'proposal': proposal}
+
+    # Execution path: verify Node.js present
+    try:
+        node_check = subprocess.run(['node', '--version'], capture_output=True, text=True)
+        if node_check.returncode != 0:
+            raise Exception('node not available')
+    except Exception:
+        return {'action': 'error', 'message': 'Node.js runtime not found. Install Node.js to use puppeteer (https://nodejs.org/).'}
+
+    # Verify puppeteer is installed
+    try:
+        check = subprocess.run(['node', '-e', "require('puppeteer')"], capture_output=True, text=True)
+        if check.returncode != 0:
+            raise Exception('puppeteer not installed')
+    except Exception:
+        return {'action': 'error', 'message': "The npm package 'puppeteer' is not installed. Run 'npm install puppeteer' in the project root."}
+
+    # Locate the runner script
+    runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'node_tools', 'puppeteer_runner.js')
+    if not os.path.exists(runner):
+        return {'action': 'error', 'message': f'Puppeteer runner script not found at {runner}.'}
+
+    payload = {
+        'url': args.get('url'),
+        'action': action,
+        'selector': args.get('selector'),
+        'path': args.get('path'),
+        'script': args.get('script'),
+        'headless': args.get('headless', True),
+        'viewport': args.get('viewport'),
+        'timeout': args.get('timeout', 30),
+        'fullPage': args.get('fullPage', False),
+        'executablePath': args.get('executablePath')
+    }
+
+    try:
+        proc = subprocess.run(['node', runner], input=json.dumps(payload), capture_output=True, text=True, timeout=args.get('timeout', 60))
+        stdout = (proc.stdout or '')
+        stderr = (proc.stderr or '')
+
+        # Attempt robust JSON extraction from stdout/stderr: handle prefixes, suffixes, or split JSON
+        def _parse_json_from_text(text: str):
+            if not text:
+                return None
+            # try direct parse
+            try:
+                return json.loads(text)
+            except Exception:
+                pass
+            # try to find a JSON object substring
+            first = text.find('{')
+            last = text.rfind('}')
+            if first != -1 and last != -1 and last > first:
+                candidate = text[first:last+1]
+                try:
+                    return json.loads(candidate)
+                except Exception:
+                    pass
+            return None
+
+        res_json = _parse_json_from_text(stdout)
+        if not res_json:
+            res_json = _parse_json_from_text(stderr)
+        if not res_json:
+            # combine streams without inserting extra characters to allow seamless reassembly
+            res_json = _parse_json_from_text(stdout + stderr)
+
+        if res_json:
+            if res_json.get('status') == 'ok':
+                return {'action': 'result', 'output': res_json.get('output')}
+            return {'action': 'error', 'message': res_json.get('message', 'Node runner reported an error'), 'diagnostic': res_json.get('diagnostic')}
+
+        # If parsing failed, return helpful diagnostic excerpts
+        short_stdout = (stdout[:1000] + '...') if len(stdout) > 1000 else stdout
+        short_stderr = (stderr[:1000] + '...') if len(stderr) > 1000 else stderr
+        return {
+            'action': 'error',
+            'message': 'Invalid response from Puppeteer runner (could not parse JSON).',
+            'diagnostic': {
+                'stdout_excerpt': short_stdout,
+                'stderr_excerpt': short_stderr,
+                'stdout_len': len(stdout),
+                'stderr_len': len(stderr)
+            }
+        }
+
+    except subprocess.TimeoutExpired as e:
+        return {'action': 'error', 'message': f'Puppeteer runner timed out: {e}'}
+    except Exception as e:
+        return {'action': 'error', 'message': str(e)}
+
+
 def load_secrets(context: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Load secrets for tools.
 

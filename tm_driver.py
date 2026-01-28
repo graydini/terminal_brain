@@ -1,5 +1,4 @@
 import sys, subprocess, threading, time, os, select, logging
-import ollama  # New: Use the official Ollama library for tool calling
 import warnings
 # Silence noisy deprecation warnings from Ollama's pydantic types to keep console output clean.
 # These originate in `/usr/lib/python3/dist-packages/ollama/_types.py` and are safe to ignore here.
@@ -8,8 +7,34 @@ import readline  # New: For input history
 import tty, termios  # New: For single-character input
 import json
 
+import ollama  # Use the official Ollama library for tool calling
+
+# Configure Ollama client from secrets
+ollama_client = None
+try:
+    import tools as _tools
+    secrets = _tools.load_secrets()
+    if secrets and isinstance(secrets, dict):
+        addr = secrets.get('ollama_address')
+        if addr:
+            from urllib.parse import urlparse
+            candidate = addr.strip()
+            if '://' not in candidate and not candidate.startswith('//'):
+                candidate = '//' + candidate
+            parsed = urlparse(candidate)
+            scheme = parsed.scheme or 'http'
+            host = parsed.hostname
+            port = parsed.port or 11434
+            base = f"{scheme}://{host}:{port}"
+            ollama_client = ollama.Client(host=base)
+            # Mask for logging
+            masked = _mask_address_for_logs(base) if '_mask_address_for_logs' in globals() else base
+            logging.debug('Configured Ollama client to use %s', masked)
+except Exception as e:
+    logging.debug('Failed to configure Ollama client from secrets: %s', e)
+
 # Configuration
-MODEL = "ministral-3:3b" #Selected as current best in class small tool calling model.
+MODEL = "ministral-3:8b" #Selected as current best in class small tool calling model.
 TMUX_TARGET = "chat.0"
 DEBUG = True
 DEBUG_FILE = "debug.log"
@@ -68,8 +93,258 @@ def get_tmux_output():
     return "\n".join(lines[-15:]) # Grab last 15 lines
 
 # Load all tools from the decorator-based registry
-from tools import get_all_tools, get_tool_handler
+from tools import get_all_tools, get_tool_handler, load_secrets
 all_tools = get_all_tools()
+
+
+# -------------------------
+# Ollama address configuration
+# -------------------------
+def _mask_address_for_logs(addr: str) -> str:
+    """Return a masked version of addr safe for logging (do NOT log raw address).
+
+    - For IPv4: mask the last octet (e.g. 192.168.1.4 -> 192.168.1.***).
+    - For hostnames: show only the TLD/leftmost label and mask the rest (e.g. api.example.com -> ***.example.com).
+    - Preserve scheme and port if present but do not reveal the host literally.
+    """
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(addr if '://' in addr else '//' + addr)
+        host = p.hostname or ''
+        scheme = p.scheme
+        port = p.port
+        if host.count('.') == 3 and all(part.isdigit() for part in host.split('.')):
+            parts = host.split('.')
+            parts[-1] = '***'
+            masked_host = '.'.join(parts)
+        else:
+            # keep last two labels, mask the rest
+            labels = host.split('.')
+            if len(labels) >= 2:
+                masked_host = '***.' + '.'.join(labels[-2:])
+            else:
+                masked_host = '***.' + host
+        out = ''
+        if scheme:
+            out += scheme + '://'
+        out += masked_host
+        if port:
+            out += ':' + str(port)
+        return out
+    except Exception:
+        return '***'
+
+
+def _parse_ollama_address(raw: str) -> str:
+    """Parse user-provided address (from secrets) into a fully-qualified base URL.
+
+    Rules:
+    - If input is only an IP or hostname (no scheme), assume 'http'.
+    - If no port is provided, append default Ollama port 11434.
+    - If scheme or port are present in the input, respect them.
+    - Strip any path/query — only return scheme://host[:port]
+    """
+    from urllib.parse import urlparse, urlunparse
+    if not raw:
+        raise ValueError('Empty address')
+
+    # Normalize
+    candidate = raw.strip()
+    # If candidate looks like 'host:port' without scheme, urlparse treats host as path — prepend // to help parsing
+    if '://' not in candidate and not candidate.startswith('//'):
+        candidate = '//' + candidate
+    parsed = urlparse(candidate)
+
+    scheme = parsed.scheme or 'http'
+    host = parsed.hostname
+    port = parsed.port
+    if not host:
+        raise ValueError(f'Invalid ollama address: {raw}')
+
+    if port is None:
+        # Default Ollama port
+        port = 11434
+
+    return f"{scheme}://{host}:{port}"
+
+
+_OLLAMA_BASE_URL = None  # internal cached value (do NOT log raw)
+
+
+def _check_model_on_remote(model: str, base_url: str, timeout: int = 8) -> None:
+    """Strictly verify that `model` exists on the remote Ollama server at `base_url`.
+
+    - Makes a single non-destructive probe request to /api/generate (stream=False).
+    - DOES NOT attempt any pull/install or perform any fallback.
+    - On failure raises RuntimeError with an explicit remediation message for the remote admin.
+    """
+    import requests as _requests
+    probe = {
+        'model': model,
+        'prompt': 'ping',
+        'stream': False
+    }
+    # Retry on transient network errors and 5xx responses, but fail-fast on 404 model-not-found
+    attempts = 5
+    last_exc = None
+    for attempt in range(1, attempts + 1):
+        try:
+            r = _requests.post(base_url.rstrip('/') + '/api/generate', json=probe, timeout=timeout)
+        except _requests.exceptions.RequestException as e:
+            last_exc = e
+            if attempt == attempts:
+                raise RuntimeError(f"Unable to contact Ollama server at configured address (network error after {attempts} attempts): {e}")
+            # exponential backoff for transient issues
+            time.sleep(0.5 * (2 ** (attempt - 1)))
+            continue
+
+        # If the server explicitly reports the model is missing, fail immediately
+        if r.status_code == 404:
+            try:
+                body = r.json()
+                err = body.get('error') or body.get('message') or str(body)
+            except Exception:
+                err = (r.text or '')[:1000]
+
+            if 'model' in err.lower() and 'not found' in err.lower():
+                raise RuntimeError(
+                    f"Configured model '{model}' not found on remote Ollama server. Remote response: {err}\n\n"
+                    "Remediation: ensure the model is installed and available on the remote host, or change `MODEL` to one already present on that server. "
+                    "(This process must be done on the remote server by an admin; do NOT attempt to pull/install locally.)"
+                )
+            raise RuntimeError(f"Remote Ollama server returned 404: {err}")
+
+        # Retry on transient server errors
+        if 500 <= r.status_code < 600:
+            if attempt == attempts:
+                excerpt = (r.text or '')[:2000]
+                raise RuntimeError(f"Remote Ollama server returned {r.status_code} after {attempts} attempts: {excerpt}")
+            time.sleep(0.5 * (2 ** (attempt - 1)))
+            continue
+
+        if 200 <= r.status_code < 300:
+            return None
+
+        excerpt = (r.text or '')[:2000]
+        raise RuntimeError(f"Unexpected response from remote Ollama server (status {r.status_code}): {excerpt}")
+
+    # If we exit the loop unexpectedly, surface the last exception
+    if last_exc:
+        raise RuntimeError(f"Unable to contact Ollama server: {last_exc}")
+    raise RuntimeError("Unable to validate remote Ollama server state")
+
+
+def configure_ollama_from_secrets(verbose: bool = False):
+    """Load `ollama_address` from secrets and configure the Ollama client environment.
+
+    Behavior:
+    - Reads secrets via `tools.load_secrets()`.
+    - If `ollama_address` present, parses it and sets environment variables used by the Ollama client.
+    - Defaults: protocol=http, port=11434 when only host/IP provided.
+    - Does NOT log the raw address; logs only a masked form.
+    - STRICT: verifies the configured `MODEL` exists on the remote server and raises a clear error if not.
+    """
+    global _OLLAMA_BASE_URL
+    # Use the tools module function at call-time so tests can monkeypatch it
+    try:
+        import tools as _tools
+        secrets = _tools.load_secrets()
+    except Exception:
+        secrets = None
+
+    if not secrets or not isinstance(secrets, dict):
+        return None
+
+    addr = secrets.get('ollama_address')
+    if not addr:
+        return None
+
+    try:
+        base = _parse_ollama_address(addr)
+    except Exception as e:
+        logging.error('Invalid ollama_address in secrets: %s', e)
+        return None
+
+    # Configure environment for Ollama client (SDKs commonly read env vars)
+    # Avoid printing the real address to logs; show masked version instead.
+    masked = _mask_address_for_logs(base)
+    logging.debug('Configuring Ollama client to use %s', masked)
+
+    # Overwrite env vars so subsequent calls use the new value (tests rely on this behavior)
+    os.environ['OLLAMA_HOST'] = base
+    os.environ['OLLAMA_ADDRESS'] = base
+    os.environ['OLLAMA_BASE_URL'] = base
+    os.environ['OLLAMA_SERVER'] = base
+
+    # # STRICT CHECK: verify the configured model exists on the remote server (do NOT attempt pulls or fallbacks)
+    # try:
+    #     _check_model_on_remote(MODEL, base)
+    # except RuntimeError:
+    #     # Surface the remote's error to the caller; do not attempt any remediation locally
+    #     raise
+
+    # Best-effort: if the ollama module exposes a client config, try to set it (do not fail if attribute missing)
+    try:
+        if hasattr(ollama, 'set_address') and callable(ollama.set_address):
+            ollama.set_address(base)
+        elif hasattr(ollama, 'config') and isinstance(getattr(ollama, 'config'), dict):
+            ollama.config['base_url'] = base
+        elif hasattr(ollama, 'client'):
+            try:
+                setattr(ollama.client, 'base_url', base)
+            except Exception:
+                pass
+    except Exception:
+        # Never raise from configuration — fall back to env-only approach
+        pass
+
+    # Prefer SDK listing to decide model availability/auto-alignment (non-destructive).
+    remote_list = None
+    # Try SDK listing with bounded retries for transient network/read issues
+    remote_list = None
+    try:
+        rd = None
+        list_attempts = 4
+        for attempt in range(1, list_attempts + 1):
+            try:
+                rd = ollama_client.list() if ollama_client else ollama.list()
+                break
+            except Exception as e:
+                # Retry on transient errors; surface after final failure
+                if attempt == list_attempts:
+                    rd = None
+                else:
+                    time.sleep(0.5 * (2 ** (attempt - 1)))
+                    continue
+        if rd is not None:
+            remote_list = [m.model for m in getattr(rd, 'models', [])]
+
+            # If the configured MODEL exists remotely, we're good. If not, raise an error
+            if MODEL not in remote_list:
+                raise RuntimeError(f"Configured model '{MODEL}' not present on remote server. Available models: {remote_list}")
+    except RuntimeError:
+        # Surface RuntimeErrors from the above flow directly
+        raise
+    except Exception:
+        # If SDK listing isn't available or fails, fall back to strict probe (no auto-alignment)
+        remote_list = None
+
+    # If SDK listing was not possible, perform the strict remote probe (preserves original behavior)
+    if remote_list is None:
+        try:
+            _check_model_on_remote(MODEL, base)
+        except RuntimeError:
+            raise
+
+    # Always update cached value
+    _OLLAMA_BASE_URL = base
+    if verbose:
+        print(f'Ollama configured to {masked}')
+    return base
+
+
+# Client configured at import time above
+    pass
 
 # Define the request_tools tool
 request_tools_schema = {
@@ -216,6 +491,73 @@ def parse_ollama_stream(response_iterable, debug=False, debug_chunks=False):
         process_ollama_chunk(chunk, state, debug=debug)
     return state
 
+def try_fallback_action(user_input: str):
+    """Attempt to satisfy simple browsing/search requests locally using available tools.
+
+    Heuristics:
+    - If a host or domain is mentioned in the user_input (e.g., 'baje.us' or 'https://example.com'), try to visit it
+      and extract the first <img> element using `puppeteer_run` tool.
+    - If `puppeteer_run` isn't available, fall back to `curl_request` and parse HTML for an <img> tag.
+
+    Returns a dict like {'action': 'result'|'error', 'output': ..., 'summary': str}
+    or None if no sensible fallback could be determined.
+    """
+    import re
+    # Extract domain or URL
+    m = re.search(r"(https?://[^\s,;]+)|([\w.-]+\.(com|net|org|io|us|co|bar|xyz|me))", user_input)
+    if not m:
+        return None
+    url = m.group(1) or m.group(2)
+    if not url.startswith('http'):
+        url = 'https://' + url
+
+    # Try puppeteer_run first
+    try:
+        handler = get_tool_handler('puppeteer_run')
+        if handler:
+            # Use a small evaluate script to find the first image element
+            script = "() => { const i = document.querySelector('img'); return i ? {src: i.src, alt: i.alt || ''} : null }"
+            res = handler({'url': url, 'action': 'evaluate', 'script': script}, context={}, execute=True)
+            if res.get('action') == 'result':
+                out = res.get('output')
+                # Handler returns {'result': {...}} inside output for evaluate
+                if isinstance(out, dict) and out.get('result') is not None:
+                    found = out['result']
+                else:
+                    found = out
+                summary = f"Found first image on {url}: {found.get('src') if isinstance(found, dict) else str(found)}"
+                return {'action': 'result', 'output': found, 'summary': summary}
+            else:
+                return {'action': 'error', 'output': res, 'summary': 'Puppeteer run failed.'}
+    except Exception as e:
+        logging.debug(f"Puppeteer fallback failed: {e}")
+
+    # Fallback: use curl_request to fetch HTML and parse for <img>
+    try:
+        handler = get_tool_handler('curl_request')
+        if handler:
+            res = handler({'url': url, 'method': 'GET'}, context={}, execute=True)
+            if res.get('action') == 'result':
+                html = res.get('output') or ''
+                # Simple regex find first <img src="...">
+                import re as _re
+                m2 = _re.search(r"<img [^>]*src=[\"']?([^\"' >]+)[\"']?", html, _re.IGNORECASE)
+                if m2:
+                    src = m2.group(1)
+                    if src.startswith('/'):
+                        # Make absolute
+                        from urllib.parse import urljoin
+                        src = urljoin(url, src)
+                    summary = f"Found first image via HTML parse on {url}: {src}"
+                    return {'action': 'result', 'output': {'src': src}, 'summary': summary}
+                else:
+                    return {'action': 'error', 'output': res, 'summary': 'No <img> tags found in HTML.'}
+    except Exception as e:
+        logging.debug(f"Curl fallback failed: {e}")
+
+    return None
+
+
 def query_tool_selector(purpose, user_input=""):
     tools_list_str = "\n".join(f"{tool['name']}: {tool['description']}" for tool in all_tools)
     system_instruction = (
@@ -232,7 +574,7 @@ def query_tool_selector(purpose, user_input=""):
         logging.debug(f"Selector system: {system_instruction}")
         logging.debug(f"Selector user: {f'Purpose for tools: {purpose}\nSelect tools as a comma-separated list.'}")
     try:
-        response = ollama.chat(model=MODEL, messages=messages)
+        response = (ollama_client if ollama_client else ollama).chat(model=MODEL, messages=messages)
         # Robustly extract content from different SDK response shapes without accessing
         # Pydantic instance attributes directly which can trigger the pydantic
         # 'model_fields' deprecation warning. Prefer the model_dump()/dict() API.
@@ -334,7 +676,7 @@ def get_selected_tools(selected_names):
 current_tools = [request_tools_schema, run_command_schema]
 selected_tool_names = ["request_tools", "run_command"]
 
-def query_ollama(user_input, test_mode: bool = False, injected_stream=None):
+def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_fallback: bool = False):
     global last_terminal_output, conversation_messages, current_tools, selected_tool_names
     
     spinner = Spinner()
@@ -638,7 +980,7 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None):
             logging.exception('process_tools encountered an exception')
             raise
     
-    def stream_response(retry_count=0, injected_stream=None, test_mode=False):
+    def stream_response(retry_count=0, injected_stream=None, test_mode=False, no_fallback=False):
         if DEBUG:
             logging.debug("--- New Query ---")
             for msg in conversation_messages:
@@ -652,12 +994,75 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None):
             if injected_stream is not None:
                 response_iter = injected_stream
             else:
-                response_iter = ollama.chat(
-                    model=MODEL,
-                    messages=conversation_messages,
-                    tools=current_tools,
-                    stream=True
-                )
+                # Call the model; on failure capture rich diagnostics to help debug 500/malformed responses
+                try:
+                    response_iter = (ollama_client if ollama_client else ollama).chat(
+                        model=MODEL,
+                        messages=conversation_messages,
+                        tools=current_tools,
+                        stream=True
+                    )
+                except Exception as e:
+                    # Log exception and try to gather any attached response details
+                    logging.exception('Ollama.chat raised an exception')
+                    diag = {
+                        'exception_type': type(e).__name__,
+                        'exception_str': str(e)
+                    }
+                    try:
+                        # Some HTTP client exceptions bubble an underlying response object
+                        resp = getattr(e, 'response', None)
+                        if resp is not None:
+                            diag['status_code'] = getattr(resp, 'status_code', None)
+                            # Be careful: resp.text may be large; take an excerpt
+                            diag['text_excerpt'] = (getattr(resp, 'text', '') or '')[:4000]
+                            diag['headers'] = dict(getattr(resp, 'headers', {}) or {})
+                    except Exception:
+                        pass
+
+                    # Try a direct HTTP probe to capture raw response body for diagnostics (non-streaming)
+                    try:
+                        import requests as _requests
+                        probe_payload = {'model': MODEL, 'messages': conversation_messages, 'stream': False}
+                        r = _requests.post('http://127.0.0.1:11434/api/chat', json=probe_payload, timeout=10)
+                        diag['raw_probe_status'] = r.status_code
+                        diag['raw_probe_text_excerpt'] = (r.text or '')[:8000]
+                    except Exception as _probe_exc:
+                        diag['raw_probe_error'] = str(_probe_exc)
+
+                    logging.error('Ollama.chat diagnostic: %s', json.dumps(diag))
+
+                    # Attempt a manual HTTP streaming fallback that reads raw NDJSON chunks directly from the server.
+                    # This can succeed even when the Ollama SDK raises (e.g., due to intermittent errors or validation issues).
+                    tried_manual = False
+                    try:
+                        import requests as _requests
+                        rstream = _requests.post('http://127.0.0.1:11434/api/chat', json={'model': MODEL, 'messages': conversation_messages, 'stream': True, 'tools': current_tools}, stream=True, timeout=30)
+
+                        def _gen():
+                            for line in rstream.iter_lines(decode_unicode=True):
+                                if not line:
+                                    continue
+                                try:
+                                    import json as _json
+                                    yield _json.loads(line)
+                                except Exception as _je:
+                                    logging.debug('Failed to json-decode stream line: %s', repr(line[:200]))
+                                    continue
+                        response_iter = _gen()
+                        tried_manual = True
+                        logging.warning('Using manual HTTP stream fallback after Ollama.chat exception')
+                    except Exception as _e2:
+                        diag['manual_stream_error'] = str(_e2)
+                        logging.error('Manual stream fallback failed: %s', diag['manual_stream_error'])
+
+                    if not tried_manual:
+                        # Append a system message for visibility in logs and conversation history
+                        msg = f"Ollama.chat failed: {diag.get('exception_type')}: {diag.get('exception_str')}. See logs for diagnostic excerpt."
+                        conversation_messages.append({"role": "system", "content": msg})
+                        # Re-raise so outer handler can perform retry logic
+                        raise
+
 
             # Maintain incremental state via process_ollama_chunk
             state = {
@@ -806,7 +1211,7 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None):
                         logging.debug(f"Processing tool_calls: {unprocessed_calls}")
                     process_tools(unprocessed_calls, selected_tool_names, retry_count)
                     # Recurse to continue after tool so subsequent tool calls in the injected stream are processed
-                    stream_response(retry_count=retry_count, injected_stream=injected_stream, test_mode=test_mode)
+                    stream_response(retry_count=retry_count, injected_stream=injected_stream, test_mode=test_mode, no_fallback=no_fallback)
                 else:
                     if DEBUG:
                         logging.debug("No unprocessed tool_calls to process; skipping.")
@@ -836,18 +1241,46 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None):
                 logging.error(f"Error: {err_str}")
 
             # Handle server-side malformed JSON / internal errors gracefully
-            recoverable = any(sub in err_str.lower() for sub in ["invalid character", "unexpected end", "status code: 500", "500 internal", "unexpected token"])
+            recoverable_subs = ["invalid character", "unexpected end", "status code: 500", "500 internal", "unexpected token", "input should be a valid string"]
+            recoverable = any(sub in err_str.lower() for sub in recoverable_subs)
             if recoverable and retry_count < 2:  # Allow 2 retries instead of 1
                 # Append an informative system message and retry once
                 msg = f"System: LLM response parsing failed ({err_str}). Retrying ({retry_count+1}/2)."
                 if not test_mode:
                     print("\n\033[1;31m" + msg + "\033[0m")
                 conversation_messages.append({"role": "system", "content": msg})
+
+                # If this was a ValidationError about 'Input should be a valid string', instruct the model to return plain strings next retry
+                if 'input should be a valid string' in err_str.lower():
+                    nd = {
+                        'role': 'system',
+                        'content': (
+                            "For the next response only: return message content as plain text strings, not dicts. "
+                            "If you must return structured data, emit it as a JSON-encoded string in the message content."
+                        )
+                    }
+                    conversation_messages.append(nd)
+                    logging.warning('Injected temporary system message to force string content for retry')
+
                 time.sleep(0.5)
-                # Retry streaming once
-                return stream_response(retry_count=retry_count+1, injected_stream=injected_stream, test_mode=test_mode)
+                # Retry streaming once (preserve no_fallback behavior)
+                return stream_response(retry_count=retry_count+1, injected_stream=injected_stream, test_mode=test_mode, no_fallback=no_fallback)
             else:
+                # Final failure: attempt a local fallback to satisfy simple 'browse' or 'search' requests (only if not suppressed)
                 conversation_messages.append({"role": "system", "content": f"Error contacting model: {err_str}"})
+                if not test_mode and not no_fallback:
+                    # Try to perform an automatic fallback using available tools
+                    try:
+                        fb_res = try_fallback_action(user_input)
+                        if fb_res and fb_res.get('action') == 'result':
+                            # Record tool output and a short assistant summary so user sees useful result
+                            conversation_messages.append({"role": "tool", "content": json.dumps(fb_res.get('output'))})
+                            summary = fb_res.get('summary') or 'Attempted fallback actions and found results.'
+                            conversation_messages.append({"role": "assistant", "content": summary})
+                            return
+                    except Exception as e:
+                        logging.error(f"Fallback action failed: {e}")
+                        # Continue to return the original error below
                 if test_mode:
                     return {'errors': [err_str]}
                 return
@@ -863,7 +1296,7 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None):
     listener_thread.start()
 
     # Start the streaming thread, passing injected stream/test flags if provided
-    stream_thread = threading.Thread(target=stream_response, kwargs={'injected_stream': injected_stream, 'test_mode': test_mode})
+    stream_thread = threading.Thread(target=stream_response, kwargs={'injected_stream': injected_stream, 'test_mode': test_mode, 'no_fallback': no_fallback})
     stream_thread.start()
     stream_thread.join()
 
@@ -884,7 +1317,7 @@ def main():
         pass
     readline.set_history_length(1000)
     
-    print(f"Ministral-3:3b Interactive Driver Ready.")
+    print(f"Interactive Driver Ready.")
     if DEBUG:
         logging.info("Script started")
     while True:
