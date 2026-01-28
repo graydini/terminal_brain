@@ -745,3 +745,299 @@ def above_my_paygrade(args: Dict[str, Any], context: Dict[str, Any], execute: bo
             return {'action': 'error', 'message': f'Network error after {attempt} attempts: {e}'}
 
     return {'action': 'error', 'message': f'Failed to reach Gemini: {last_exc}'}
+
+
+@tool(
+    name="read_file",
+    description="Read the contents of a file.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "file_path": {
+                "type": "string",
+                "description": "The absolute path to the file to read."
+            },
+            "start_line": {
+                "type": "integer",
+                "description": "The line number to start reading from (1-based). Optional."
+            },
+            "end_line": {
+                "type": "integer",
+                "description": "The line number to end reading at (1-based). Optional."
+            }
+        },
+        "required": ["file_path"]
+    },
+    examples=[
+        "read_file({'file_path': '/home/user/document.txt'})",
+        "read_file({'file_path': '/home/user/script.py', 'start_line': 10, 'end_line': 20})"
+    ],
+    usage="Use this to read file contents. Specify line ranges for partial reading."
+)
+def read_file(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    file_path = args.get('file_path', '')
+    start_line = args.get('start_line')
+    end_line = args.get('end_line')
+    
+    if not file_path:
+        return {'action': 'error', 'message': 'No file path provided.'}
+    
+    if not os.path.exists(file_path):
+        return {'action': 'error', 'message': f'File does not exist: {file_path}'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'Read file: {file_path}'}
+    
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            if start_line is not None and end_line is not None:
+                lines = f.readlines()
+                start_idx = max(0, start_line - 1)
+                end_idx = min(len(lines), end_line)
+                content = ''.join(lines[start_idx:end_idx])
+            else:
+                content = f.read()
+        return {'action': 'result', 'output': content}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Failed to read file: {e}'}
+
+
+@tool(
+    name="write_file",
+    description="Write or overwrite a file with the given content.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "file_path": {
+                "type": "string",
+                "description": "The absolute path to the file to write."
+            },
+            "content": {
+                "type": "string",
+                "description": "The content to write to the file."
+            },
+            "append": {
+                "type": "boolean",
+                "description": "If true, append to the file instead of overwriting. Default is false."
+            }
+        },
+        "required": ["file_path", "content"]
+    },
+    examples=[
+        "write_file({'file_path': '/home/user/newfile.txt', 'content': 'Hello World'})",
+        "write_file({'file_path': '/home/user/log.txt', 'content': 'New entry', 'append': true})"
+    ],
+    usage="Use this to create or modify files. Be careful with existing files as they will be overwritten unless append is true."
+)
+def write_file(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    file_path = args.get('file_path', '')
+    content = args.get('content', '')
+    append = args.get('append', False)
+    
+    if not file_path:
+        return {'action': 'error', 'message': 'No file path provided.'}
+    
+    if not execute:
+        action = 'Append to' if append else 'Write to'
+        return {'action': 'propose', 'proposal': f'{action} file: {file_path}'}
+    
+    try:
+        mode = 'a' if append else 'w'
+        with open(file_path, mode, encoding='utf-8') as f:
+            f.write(content)
+        return {'action': 'result', 'output': f'Successfully {"appended to" if append else "wrote to"} {file_path}'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Failed to write file: {e}'}
+
+
+@tool(
+    name="list_dir",
+    description="List the contents of a directory.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "dir_path": {
+                "type": "string",
+                "description": "The absolute path to the directory to list."
+            }
+        },
+        "required": ["dir_path"]
+    },
+    examples=[
+        "list_dir({'dir_path': '/home/user'})",
+        "list_dir({'dir_path': '/tmp'})"
+    ],
+    usage="Use this to see what files and directories are in a given path."
+)
+def list_dir(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    dir_path = args.get('dir_path', '')
+    
+    if not dir_path:
+        return {'action': 'error', 'message': 'No directory path provided.'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'List directory: {dir_path}'}
+    
+    try:
+        if not os.path.exists(dir_path):
+            return {'action': 'error', 'message': f'Directory does not exist: {dir_path}'}
+        
+        if not os.path.isdir(dir_path):
+            return {'action': 'error', 'message': f'Path is not a directory: {dir_path}'}
+        
+        entries = os.listdir(dir_path)
+        # Sort and indicate directories with /
+        result = []
+        for entry in sorted(entries):
+            full_path = os.path.join(dir_path, entry)
+            if os.path.isdir(full_path):
+                result.append(entry + '/')
+            else:
+                result.append(entry)
+        
+        output = '\n'.join(result)
+        return {'action': 'result', 'output': output}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Failed to list directory: {e}'}
+
+
+@tool(
+    name="create_dir",
+    description="Create a new directory.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "dir_path": {
+                "type": "string",
+                "description": "The absolute path of the directory to create."
+            },
+            "parents": {
+                "type": "boolean",
+                "description": "If true, create parent directories as needed. Default is false."
+            }
+        },
+        "required": ["dir_path"]
+    },
+    examples=[
+        "create_dir({'dir_path': '/home/user/newdir'})",
+        "create_dir({'dir_path': '/home/user/deep/nested/dir', 'parents': true})"
+    ],
+    usage="Use this to create directories. Use parents=true to create nested directory structures."
+)
+def create_dir(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    dir_path = args.get('dir_path', '')
+    parents = args.get('parents', False)
+    
+    if not dir_path:
+        return {'action': 'error', 'message': 'No directory path provided.'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'Create directory: {dir_path}'}
+    
+    try:
+        if parents:
+            os.makedirs(dir_path, exist_ok=True)
+        else:
+            os.mkdir(dir_path)
+        return {'action': 'result', 'output': f'Successfully created directory: {dir_path}'}
+    except FileExistsError:
+        return {'action': 'error', 'message': f'Directory already exists: {dir_path}'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Failed to create directory: {e}'}
+
+
+@tool(
+    name="delete_file",
+    description="Delete a file or empty directory.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "The absolute path to the file or directory to delete."
+            },
+            "recursive": {
+                "type": "boolean",
+                "description": "If true, recursively delete directories. Default is false."
+            }
+        },
+        "required": ["path"]
+    },
+    examples=[
+        "delete_file({'path': '/home/user/oldfile.txt'})",
+        "delete_file({'path': '/home/user/olddir', 'recursive': true})"
+    ],
+    usage="Use this to delete files or directories. Be careful - deletions are permanent. Use recursive=true for directories with contents."
+)
+def delete_file(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    path = args.get('path', '')
+    recursive = args.get('recursive', False)
+    
+    if not path:
+        return {'action': 'error', 'message': 'No path provided.'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'Delete: {path}'}
+    
+    try:
+        if not os.path.exists(path):
+            return {'action': 'error', 'message': f'Path does not exist: {path}'}
+        
+        if os.path.isdir(path):
+            if recursive:
+                import shutil
+                shutil.rmtree(path)
+            else:
+                # Check if directory is empty
+                if os.listdir(path):
+                    return {'action': 'error', 'message': f'Directory is not empty: {path}. Use recursive=true to delete.'}
+                os.rmdir(path)
+        else:
+            os.remove(path)
+        
+        return {'action': 'result', 'output': f'Successfully deleted: {path}'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Failed to delete: {e}'}
+
+
+@tool(
+    name="move_file",
+    description="Move or rename a file or directory.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "source_path": {
+                "type": "string",
+                "description": "The absolute path to the source file or directory."
+            },
+            "dest_path": {
+                "type": "string",
+                "description": "The absolute path to the destination."
+            }
+        },
+        "required": ["source_path", "dest_path"]
+    },
+    examples=[
+        "move_file({'source_path': '/home/user/oldname.txt', 'dest_path': '/home/user/newname.txt'})",
+        "move_file({'source_path': '/home/user/file.txt', 'dest_path': '/tmp/file.txt'})"
+    ],
+    usage="Use this to move files/directories to new locations or rename them."
+)
+def move_file(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    source_path = args.get('source_path', '')
+    dest_path = args.get('dest_path', '')
+    
+    if not source_path or not dest_path:
+        return {'action': 'error', 'message': 'Both source_path and dest_path are required.'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'Move {source_path} to {dest_path}'}
+    
+    try:
+        if not os.path.exists(source_path):
+            return {'action': 'error', 'message': f'Source does not exist: {source_path}'}
+        
+        os.rename(source_path, dest_path)
+        return {'action': 'result', 'output': f'Successfully moved {source_path} to {dest_path}'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Failed to move: {e}'}
