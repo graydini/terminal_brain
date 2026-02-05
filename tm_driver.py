@@ -1,5 +1,7 @@
 import sys, subprocess, threading, time, os, select, logging
 import warnings
+import shutil
+import textwrap
 # Silence noisy deprecation warnings from Ollama's pydantic types to keep console output clean.
 # These originate in `/usr/lib/python3/dist-packages/ollama/_types.py` and are safe to ignore here.
 warnings.filterwarnings('ignore', module=r'ollama\._types')
@@ -85,12 +87,193 @@ class Spinner:
         sys.stdout.write("\r" + " " * clear_len + "\r")
         sys.stdout.flush()
 
+
+class StreamingTextFormatter:
+    """Handles proper text wrapping and line breaking for streaming LLM output.
+    
+    Accumulates text and outputs it with proper line wrapping to respect terminal width.
+    Handles both explicit newlines from the LLM and soft-wraps for long lines.
+    """
+    def __init__(self, indent_width=0):
+        self.buffer = ""
+        self.current_line_len = indent_width
+        self.indent_width = indent_width
+        self._term_width = None
+        self._last_was_newline = False
+        # Tracks whether the very first line (which follows the printed
+        # prompt prefix) has been emitted. Continuation lines should be
+        # indented by `indent_width` after the first line.
+        self._first_line = True
+        # Preserve a flag for normalizing leading whitespace on wrap
+        self._preserve_next_leading_ws = False
+    
+    @property
+    def term_width(self):
+        """Get terminal width, caching it for performance."""
+        if self._term_width is None:
+            try:
+                self._term_width = shutil.get_terminal_size().columns - 2  # Leave margin
+            except Exception:
+                self._term_width = 78  # Fallback
+        return self._term_width
+    
+    def write(self, text):
+        """Process and output text with proper wrapping.
+        
+        Handles:
+        - Explicit newlines (\n) from the LLM
+        - Word-boundary wrapping for long lines
+        - Preserves formatting like markdown, code blocks, etc.
+        """
+        if not text:
+            return
+        
+        output = []
+        for char in text:
+            if char == '\n':
+                # Explicit newline - output buffer and start new line
+                output.append(self.buffer + '\n')
+                self.buffer = ""
+                self.current_line_len = 0
+                self._last_was_newline = True
+            else:
+                # If we're at the start of a line, collapse excessive leading
+                # whitespace for prose (but preserve code blocks / lists).
+                at_line_start = self._last_was_newline or self.current_line_len == 0
+                if at_line_start and char == ' ':
+                    # Avoid printing long runs of leading spaces produced by the
+                    # LLM stream (they cause the visual mis-alignment the user
+                    # reported). Preserve indentation only for likely
+                    # preformatted/code/list lines.
+                    if not getattr(self, '_preserve_next_leading_ws', False):
+                        # Append a single space placeholder if the line will be
+                        # prose; otherwise skip (we'll normalize later).
+                        if len(self.buffer) == 0:
+                            self.buffer += ' '
+                            self.current_line_len += 1
+                        # mark that we've handled leading whitespace for this
+                        # line so subsequent spaces are ignored
+                        self._preserve_next_leading_ws = True
+                        self._last_was_newline = False
+                        continue
+
+                # Normal append
+                self.buffer += char
+                self.current_line_len += 1
+                self._last_was_newline = False
+                # Once we see a non-space char, allow leading-ws preservation
+                if not char.isspace():
+                    self._preserve_next_leading_ws = False
+
+                # Check if we need to wrap
+                if self.current_line_len >= self.term_width:
+                    # Try to find a word boundary to wrap at
+                    wrap_point = self.buffer.rfind(' ')
+                    if wrap_point > 0 and wrap_point > len(self.buffer) // 2:
+                        # Wrap at word boundary; normalize leading whitespace
+                        to_emit = self.buffer[:wrap_point]
+                        remainder = self.buffer[wrap_point + 1:]
+                        remainder = self._normalize_leading_whitespace(remainder)
+                        output.append(to_emit + '\n')
+                        self.buffer = remainder
+                        self.current_line_len = len(self.buffer)
+                    else:
+                        # No good break point - force wrap
+                        output.append(self.buffer + '\n')
+                        self.buffer = ""
+                        self.current_line_len = 0
+        
+        # Output collected text. Ensure continuation lines are indented
+        for chunk in output:
+            if not chunk:
+                continue
+            # If this is a continuation line (not the very first line),
+            # prepend the indent unless the chunk clearly represents a
+            # preformatted/code/list line.
+            is_preformatted = chunk.startswith('    ') or chunk.lstrip().startswith(('```', '>', '-', '*', '    '))
+            if not self._first_line and not is_preformatted:
+                # Prepend indentation to each physical line in the chunk
+                lines = chunk.split('\n')
+                for i, ln in enumerate(lines):
+                    if ln == '' and i == len(lines) - 1:
+                        # trailing empty line (because chunk ended with \n)
+                        sys.stdout.write('\n')
+                    else:
+                        if i > 0:
+                            sys.stdout.write(' ' * self.indent_width)
+                        sys.stdout.write(ln)
+                        if i < len(lines) - 1:
+                            sys.stdout.write('\n')
+            else:
+                sys.stdout.write(chunk)
+
+            # Any chunk that ends with a newline means subsequent output is a continuation line
+            if chunk.endswith('\n'):
+                self._first_line = False
+                self._last_was_newline = True
+        sys.stdout.flush()
+    
+    def _normalize_leading_whitespace(self, s: str) -> str:
+        """Normalize leading whitespace for wrapped/prose lines.
+
+        - Preserve indentation for code blocks (```), explicit 4+ space
+          preformatted lines, tabs, blockquotes (>) and list markers (-, *, 1.).
+        - Otherwise collapse leading runs of spaces to a single space.
+        """
+        if not s:
+            return s
+        # Preserve obvious preformatted/code/list constructs
+        if s.startswith('```') or s.startswith('\t') or s.startswith('    ') or s.lstrip().startswith(('>', '-', '*')):
+            return s
+        # Collapse leading spaces to at most one for prose
+        stripped = s.lstrip(' ')
+        if stripped and s.startswith(' '):
+            return ' ' + stripped
+        return stripped
+
+    def flush(self):
+        """Flush any remaining buffer content. Ensure a newline is emitted
+        so the user's input prompt appears on a fresh line.
+        """
+        if self.buffer:
+            # If this is a continuation line, prepend indent
+            if not self._first_line and not self.buffer.startswith('    '):
+                sys.stdout.write(' ' * self.indent_width)
+            sys.stdout.write(self.buffer)
+            # Ensure the line is terminated so input() shows on next line
+            if not self.buffer.endswith('\n'):
+                sys.stdout.write('\n')
+            self.buffer = ""
+            self.current_line_len = 0
+            self._first_line = False
+            self._last_was_newline = True
+        sys.stdout.flush()
+
+
 def get_tmux_output():
     """Captures the top pane's current view."""
     time.sleep(0.5) # Wait for command to output
     result = subprocess.run(["tmux", "capture-pane", "-pt", TMUX_TARGET], capture_output=True, text=True)
     lines = result.stdout.strip().split('\n')
     return "\n".join(lines[-15:]) # Grab last 15 lines
+
+
+def reflow_last_output():
+    """Re-render the last assistant output with correct wrapping and prompt.
+
+    Use when past output was mis-wrapped or the input prompt was not shown.
+    This is non-destructive and only affects local terminal rendering.
+    """
+    global last_terminal_output
+    if not last_terminal_output:
+        print("(no assistant output to reflow)")
+        return
+    prompt_prefix = f"\033[1;36m{MODEL}>\033[0m "
+    fmt = StreamingTextFormatter(indent_width=len(MODEL) + 3)
+    # Print prompt prefix and reflow
+    print(prompt_prefix, end="")
+    fmt.write(last_terminal_output)
+    fmt.flush()
 
 # Load all tools from the decorator-based registry
 from tools import get_all_tools, get_tool_handler, load_secrets
@@ -893,67 +1076,60 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_f
                     # Proposal: the handler wants to be executed (execute=True). Auto-run it.
                     if resp.get('action') == 'propose':
                         proposal = resp.get('proposal', '')
-                    # Stop spinner and suppress noisy deprecation warnings when printing proposal
-                    try:
-                        spinner.stop()
-                    except Exception:
-                        pass
-                    import warnings as _warnings
-                    with _warnings.catch_warnings():
-                        _warnings.filterwarnings('ignore', message=r'.*model_fields.*')
-                        _warnings.filterwarnings('ignore', module=r'ollama\._types')
-                        print(f"\n\n\033[1;33mPROPOSED {tool_name.upper()}: {proposal}\033[0m", flush=True)
-
-                    # Mark as processed immediately to avoid duplicate execution in concurrent/recursive flows
-                    if call_id:
-                        processed_tool_calls.add(call_id)
-                    else:
-                        processed_tool_calls.add(stable_key)
-
-                    # Auto-execute proposed actions immediately (no interactive confirmation)
-                    logging.debug(f"Executing handler for {tool_name} with args={args}")
-                    try:
-                        exec_resp = handler(args, context, execute=True)
-                    except Exception as e:
-                        logging.exception(f"Execution error for {tool_name}")
+                        # Stop spinner and suppress noisy deprecation warnings when printing proposal
                         try:
                             spinner.stop()
                         except Exception:
                             pass
-                        print(f"\n\033[1;31mExecution error for {tool_name}: {e}\033[0m", flush=True)
-                        conversation_messages.append({"role": "system", "content": f"Execution error for {tool_name}: {e}"})
-                        continue
-                    logging.debug(f"Execution complete for {tool_name}; exec_resp={exec_resp}")
+                        import warnings as _warnings
+                        with _warnings.catch_warnings():
+                            _warnings.filterwarnings('ignore', message=r'.*model_fields.*')
+                            _warnings.filterwarnings('ignore', module=r'ollama\._types')
+                            print(f"\n\n\033[1;33mPROPOSED {tool_name.upper()}: {proposal}\033[0m", flush=True)
 
-                    if exec_resp.get('action') == 'result':
-                        output = exec_resp.get('output', '')
-                        last_terminal_output = output
-                        tool_result = {"role": "tool", "content": output}
-                        if 'id' in tool_call:
-                            tool_result["tool_call_id"] = tool_call['id']
-                        conversation_messages.append(tool_result)
-                        # Stop spinner so status prints cleanly
-                        try:
-                            spinner.stop()
-                        except Exception:
-                            pass
-                        print("\033[1;30m(Tool result processed)\033[0m", flush=True)
-                        # Mark processed
+                        # Mark as processed immediately to avoid duplicate execution in concurrent/recursive flows
                         if call_id:
                             processed_tool_calls.add(call_id)
                         else:
                             processed_tool_calls.add(stable_key)
-                        continue
 
-                    if exec_resp.get('action') == 'error':
-                        err = exec_resp.get('message')
+                        # Auto-execute proposed actions immediately (no interactive confirmation)
+                        logging.debug(f"Executing handler for {tool_name} with args={args}")
                         try:
-                            spinner.stop()
-                        except Exception:
-                            pass
-                        print(f"\n\033[1;31mTool error: {err}\033[0m", flush=True)
+                            exec_resp = handler(args, context, execute=True)
+                        except Exception as e:
+                            logging.exception(f"Execution error for {tool_name}")
+                            try:
+                                spinner.stop()
+                            except Exception:
+                                pass
+                            print(f"\n\033[1;31mExecution error for {tool_name}: {e}\033[0m", flush=True)
+                            conversation_messages.append({"role": "system", "content": f"Execution error for {tool_name}: {e}"})
+                            continue
+                        logging.debug(f"Execution complete for {tool_name}; exec_resp={exec_resp}")
 
+                        if exec_resp.get('action') == 'result':
+                            output = exec_resp.get('output', '')
+                            last_terminal_output = output
+                            tool_result = {"role": "tool", "content": output}
+                            if 'id' in tool_call:
+                                tool_result["tool_call_id"] = tool_call['id']
+                            conversation_messages.append(tool_result)
+                            # Stop spinner so status prints cleanly
+                            try:
+                                spinner.stop()
+                            except Exception:
+                                pass
+                            print("\033[1;30m(Tool result processed)\033[0m", flush=True)
+                            continue
 
+                        if exec_resp.get('action') == 'error':
+                            err = exec_resp.get('message')
+                            try:
+                                spinner.stop()
+                            except Exception:
+                                pass
+                            print(f"\n\033[1;31mTool error: {err}\033[0m", flush=True)
 
 
                 # End of current pass; process any deferred tool calls on next pass
@@ -964,16 +1140,16 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_f
             # (for example, when there are no pending calls), so guard access to avoid
             # UnboundLocalError.
             if 'resp' in locals():
-                        action = resp.get('action')
-                        if action not in ('add_tools', 'result', 'propose', 'error'):
-                            if (DEBUG or os.environ.get('TERMINAL_BRAIN_VERBOSE') == '1') and not test_mode:
-                                try:
-                                    spinner.stop()
-                                except Exception:
-                                    pass
-                                print(f"\n[WARN] Unknown tool handler action for {tool_name}: {resp}", flush=True)
-                            if DEBUG:
-                                logging.debug(f"Unknown tool handler action for {tool_name}: {resp}")
+                action = resp.get('action')
+                if action not in ('add_tools', 'result', 'propose', 'error'):
+                    if (DEBUG or os.environ.get('TERMINAL_BRAIN_VERBOSE') == '1') and not test_mode:
+                        try:
+                            spinner.stop()
+                        except Exception:
+                            pass
+                        print(f"\n[WARN] Unknown tool handler action for {tool_name}: {resp}", flush=True)
+                    if DEBUG:
+                        logging.debug(f"Unknown tool handler action for {tool_name}: {resp}")
             # Do not append 'Unknown tool handler action' to conversation messages to avoid
             # injecting system-level instructions or misleading the assistant in later turns.
         except Exception as e:
@@ -1074,6 +1250,8 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_f
             }
 
             first_chunk_handled = False
+            # Create a streaming text formatter for proper line wrapping
+            text_formatter = None
             # Suppress noisy warnings (e.g., Pydantic deprecation messages from Ollama)
             import warnings as _warnings
             with _warnings.catch_warnings():
@@ -1161,11 +1339,18 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_f
                         # On first content chunk, stop spinner and print prompt so output is readable
                         if not first_chunk_handled and not test_mode:
                             spinner.stop()
-                            print(f"\033[1;36m{MODEL}>\033[0m ", end="")
+                            prompt_prefix = f"\033[1;36m{MODEL}>\033[0m "
+                            print(prompt_prefix, end="")
+                            # Create text formatter with indent matching prompt width
+                            text_formatter = StreamingTextFormatter(indent_width=len(MODEL) + 3)
                             first_chunk_handled = True
-                        if not test_mode:
-                            # Print content within the suppressed-warnings context to avoid churn
-                            print(content, end="", flush=True)
+                        if not test_mode and text_formatter:
+                            # Use the streaming text formatter for proper line wrapping
+                            text_formatter.write(content)
+
+            # Flush any remaining buffered text from the formatter
+            if text_formatter:
+                text_formatter.flush()
 
             if DEBUG:
                 logging.debug(f"Output: {state['full_response']}")
@@ -1187,6 +1372,52 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_f
                 assistant_msg = {"role": "assistant", "content": state['full_response']}
                 if state['tool_calls']:
                     assistant_msg["tool_calls"] = state['tool_calls']
+
+                # Record last assistant output so the user can reflow it with /reflow
+                try:
+                    global last_terminal_output
+                    last_terminal_output = state.get('full_response', '') or ''
+                except Exception:
+                    pass
+
+                # Speak the assistant output if TTS is enabled and Piper is available.
+                try:
+                    from threading import Thread
+                    # Only attempt to speak when a voice controller exists and TTS is enabled
+                    if globals().get('_voice_controller') and getattr(_voice_controller, 'config', None):
+                        cfg = _voice_controller.config
+                        if cfg.tts_enabled:
+                            tts = getattr(_voice_controller, 'tts', None)
+                            if tts and getattr(tts, '_initialized', False):
+                                # Speak asynchronously to avoid blocking the streaming UI.
+                                def _speak_async(text):
+                                    try:
+                                        ok = tts.speak(text, blocking=False)
+                                        if not ok:
+                                            # Surface immediate visibility for runtime failures (once per session)
+                                            if getattr(_voice_controller, '_warn_once', None):
+                                                _voice_controller._warn_once('tts_playback_failed', '\n\033[1;31m[TTS] Playback failed (see logs)\033[0m')
+                                            import logging as _logging
+                                            _logging.getLogger(__name__).warning('TTS.speak returned False for assistant output')
+                                    except Exception as _e:
+                                        if getattr(_voice_controller, '_warn_once', None):
+                                            _voice_controller._warn_once('tts_exception', '\n\033[1;31m[TTS] Exception during speak (see logs)\033[0m')
+                                        import logging as _logging
+                                        _logging.getLogger(__name__).exception('TTS speak exception')
+
+                                # Limit spoken length to avoid very long reads; configurable later.
+                                text_to_speak = (state['full_response'] or '').strip()[:1200]
+                                Thread(target=_speak_async, args=(text_to_speak,), daemon=True).start()
+                            else:
+                                # If Piper initialization was never attempted, do not print a warning
+                                tts_init_attempted = bool(tts and getattr(tts, '_init_attempted', False))
+                                if cfg.tts_enabled and tts_init_attempted and getattr(_voice_controller, '_warn_once', None):
+                                    _voice_controller._warn_once('tts_not_init', '\n\033[1;31m[TTS] configured but Piper not initialized — run: pip install piper-tts or disable /tts\033[0m')
+                                # Otherwise remain silent to avoid false positives
+                except Exception:
+                    # Do not let TTS errors interrupt the main streaming loop
+                    pass
+
                 conversation_messages.append(assistant_msg)
 
             if state['tool_calls'] and not stop_flag[0]:
@@ -1210,8 +1441,10 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_f
                     if DEBUG:
                         logging.debug(f"Processing tool_calls: {unprocessed_calls}")
                     process_tools(unprocessed_calls, selected_tool_names, retry_count)
-                    # Recurse to continue after tool so subsequent tool calls in the injected stream are processed
-                    stream_response(retry_count=retry_count, injected_stream=injected_stream, test_mode=test_mode, no_fallback=no_fallback)
+                    # Skip recursion in test mode to avoid infinite loops with fixed injected streams
+                    if not test_mode:
+                        # Recurse to continue after tool so subsequent tool calls in the injected stream are processed
+                        stream_response(retry_count=retry_count, injected_stream=injected_stream, test_mode=test_mode, no_fallback=no_fallback)
                 else:
                     if DEBUG:
                         logging.debug("No unprocessed tool_calls to process; skipping.")
@@ -1309,7 +1542,125 @@ def query_ollama(user_input, test_mode: bool = False, injected_stream=None, no_f
 
     print("\n")
 
+    # --- UX: clear the user's main (top) pane when the driver has finished processing
+    # Only attempt to clear when running inside a tmux session and when a TMUX_TARGET is set.
+    try:
+        if os.environ.get('TMUX') and TMUX_TARGET:
+            # Send the clear command to the top/input pane so the user's main terminal is clean.
+            subprocess.run(["tmux", "send-keys", "-t", TMUX_TARGET, "clear", "Enter"], check=False)
+    except Exception:
+        # Non-fatal; do not crash the interactive driver if tmux isn't available.
+        pass
+
+
+
+# Voice control integration
+_voice_controller = None
+_voice_enabled = False
+
+
+def init_voice():
+    """Initialize voice control components."""
+    global _voice_controller, _voice_enabled
+    try:
+        from voice import VoiceController, VoiceConfig
+        config = VoiceConfig()
+        _voice_controller = VoiceController(config)
+        if _voice_controller.initialize():
+            _voice_enabled = True
+            logging.info("Voice control initialized")
+            return True
+        else:
+            logging.warning("Voice control initialization incomplete")
+            return False
+    except ImportError as e:
+        logging.warning(f"Voice control not available: {e}")
+        return False
+    except Exception as e:
+        logging.error(f"Failed to initialize voice control: {e}")
+        return False
+
+
+def voice_command_handler(text: str) -> str:
+    """Handle voice commands by passing them to the LLM."""
+    if not text.strip():
+        return ""
+    
+    # Process the voice command through the LLM
+    print(f"\n\033[1;35m🎤 Voice>\033[0m {text}")
+    query_ollama(text)
+    
+    # The response is already printed by query_ollama, so just acknowledge
+    return ""
+
+
+def toggle_voice_stt(enabled: bool = None):
+    """Toggle speech-to-text."""
+    global _voice_controller
+    if _voice_controller:
+        _voice_controller.toggle_stt(enabled)
+        status = "enabled" if _voice_controller.config.stt_enabled else "disabled"
+        print(f"\033[1;33mSTT {status}\033[0m")
+
+
+def toggle_voice_tts(enabled: bool = None):
+    """Toggle text-to-speech."""
+    global _voice_controller
+    if _voice_controller:
+        _voice_controller.toggle_tts(enabled)
+        status = "enabled" if _voice_controller.config.tts_enabled else "disabled"
+        print(f"\033[1;33mTTS {status}\033[0m")
+
+
+def toggle_voice_clipboard(enabled: bool = None):
+    """Toggle clipboard/typing mode."""
+    global _voice_controller
+    if _voice_controller:
+        _voice_controller.toggle_clipboard_mode(enabled)
+        status = "enabled" if _voice_controller.config.clipboard_mode else "disabled"
+        print(f"\033[1;33mClipboard mode {status}\033[0m")
+
+
+def start_voice_listening():
+    """Start continuous voice listening."""
+    global _voice_controller
+    if _voice_controller:
+        _voice_controller.set_command_callback(voice_command_handler)
+        _voice_controller.listen_continuous()
+        # Show the configured wake word dynamically (do NOT hard-code)
+        wk = getattr(_voice_controller.config, 'wake_word', None)
+        if wk:
+            print(f"\033[1;32m🎤 Voice listening started (say '{wk}' to activate)\033[0m")
+        else:
+            print("\033[1;32m🎤 Voice listening started\033[0m")
+
+
+def stop_voice_listening():
+    """Stop voice listening."""
+    global _voice_controller
+    if _voice_controller:
+        _voice_controller.stop()
+        print("\033[1;33m🎤 Voice listening stopped\033[0m")
+
+
+def voice_speak(text: str):
+    """Speak text using TTS."""
+    global _voice_controller
+    if _voice_controller and _voice_controller.config.tts_enabled:
+        _voice_controller.tts.speak(text)
+
+
+def voice_listen_once() -> str:
+    """Listen and transcribe a single utterance."""
+    global _voice_controller
+    if _voice_controller:
+        return _voice_controller.listen_once()
+    return ""
+
+
 def main():
+    global _voice_controller, _voice_enabled
+    
     history_file = os.path.expanduser("~/.tmux_chat_history")
     try:
         readline.read_history_file(history_file)
@@ -1318,16 +1669,135 @@ def main():
     readline.set_history_length(1000)
     
     print(f"Interactive Driver Ready.")
+    
+    # Voice control is NOW ALWAYS ON by default - openwakeword is the trigger mechanism
+    # Can be disabled with --no-voice flag
+    disable_voice = '--no-voice' in sys.argv or '--novoice' in sys.argv
+    clipboard_mode = '--clipboard' in sys.argv or '-c' in sys.argv
+    
+    if not disable_voice:
+        print("\033[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+        print("\033[1;32m🎤 VOICE CONTROL ACTIVE\033[0m")
+        print("\033[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+        print("Initializing voice control...")
+        if init_voice():
+            if clipboard_mode:
+                toggle_voice_clipboard(True)
+            start_voice_listening()
+
+            # Clear the main terminal/pane so the driver presents a clean UI.
+            try:
+                # If running inside tmux and a TMUX_TARGET is configured, send
+                # the clear command to that pane so the main terminal is cleared.
+                if os.environ.get('TMUX') and TMUX_TARGET:
+                    subprocess.run(["tmux", "send-keys", "-t", TMUX_TARGET, "clear", "Enter"], check=False)
+                # Otherwise, clear the current TTY (if interactive)
+                elif hasattr(sys.stdout, 'isatty') and sys.stdout.isatty():
+                    # Move cursor home and clear screen
+                    print('\u001b[H\u001b[2J', end='', flush=True)
+            except Exception:
+                # Non-fatal; continue even if clearing fails
+                pass
+
+            # One-line audit banner showing the active listening mode (helps avoid
+            # confusion about whether wake-word or continuous STT is active).
+            if _voice_controller:
+                mode = ("continuous STT (hot-mic)" if _voice_controller.config.stt_enabled and not _voice_controller.config.wake_word_enabled
+                        else "wake-word")
+                ww = _voice_controller.config.wake_word or "<none>"
+                tts_state = 'on' if _voice_controller.config.tts_enabled else 'off'
+                print(f"▶ LISTENING MODE: {mode} — wake_word='{ww}' — TTS={tts_state}")
+        else:
+            print("\033[1;31mVoice control failed to initialize.\033[0m")
+    
     if DEBUG:
         logging.info("Script started")
+    
+    # Print help
+    print("\nCommands:")
+    if _voice_enabled:
+        # Show the canonical wake word to users explicitly
+        wake_word = _voice_controller.config.wake_word if _voice_controller else "the wake word"
+        print(f"\033[1;32m  🎤 Say '{wake_word}' to trigger voice input\033[0m")
+        print("  /novoice    - Stop voice listening")
+    print("  /stt        - Toggle speech-to-text")
+    print("  /tts        - Toggle text-to-speech")
+    print("  /clipboard  - Toggle clipboard/typing mode")
+    print("  exit/quit   - Exit\n")
+    
     while True:
         try:
+            # Suspend the level meter while prompting so it doesn't corrupt input
+            try:
+                if _voice_controller:
+                    _voice_controller._level_meter.suspend()
+            except Exception:
+                pass
+
             user_msg = input("\033[1;32mYou>\033[0m ")
-            if user_msg.lower() in ['exit', 'quit']: break
-            if user_msg.strip():  # Only add non-empty messages
-                readline.add_history(user_msg)
-            query_ollama(user_msg)
-        except KeyboardInterrupt: break
+
+            # Resume meter visibility (listener thread controls actual rendering)
+            try:
+                if _voice_controller:
+                    _voice_controller._level_meter.resume()
+            except Exception:
+                pass
+
+            # Handle special commands (always intercept commands that start with '/')
+            um = user_msg.strip()
+            if um.lower() in ['exit', 'quit']:
+                break
+
+            if um.startswith('/'):
+                cmd = um[1:].lower().split(maxsplit=1)
+                cmd_name = cmd[0] if cmd else ''
+
+                if cmd_name == 'novoice':
+                    stop_voice_listening()
+                    continue
+                elif cmd_name == 'stt':
+                    toggle_voice_stt()
+                    continue
+                elif cmd_name == 'tts':
+                    toggle_voice_tts()
+                    continue
+                elif cmd_name == 'clipboard':
+                    toggle_voice_clipboard()
+                    continue
+                elif cmd_name == 'meter':
+                    # toggle meter persistence
+                    if _voice_controller:
+                        new = not getattr(_voice_controller._level_meter, '_enabled', True)
+                        _voice_controller._level_meter.set_enabled(new)
+                        print(f"\033[1;33mMeter {'enabled' if new else 'disabled'}\033[0m")
+                    continue
+                elif cmd_name == 'wake-test':
+                    if _voice_controller:
+                        print('\nRunning wake-word diagnostic (plays wake word, records, reports scores)')
+                        res = _voice_controller.self_wake_via_tts(_voice_controller.config.wake_word)
+                        print('Diagnostic result:', res)
+                    continue
+                elif cmd_name == 'reflow':
+                    reflow_last_output()
+                    continue
+
+            if um:  # Only add non-empty messages
+                readline.add_history(um)
+            # Anything beginning with '/' has been handled above and will not be
+            # forwarded to the LLM; send the remaining user text to the LLM.
+            query_ollama(um)
+        except KeyboardInterrupt:
+            break
+    
+    # Cleanup voice control
+    if _voice_controller:
+        _voice_controller.cleanup()
+    
+    # Save history
+    try:
+        readline.write_history_file(history_file)
+    except Exception:
+        pass
 
 
 # Testing helper: parse-only wrapper (DO NOT use this to bypass real external calls)

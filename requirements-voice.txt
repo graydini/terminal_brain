@@ -1,0 +1,23 @@
+# Voice control dependencies for terminal_brain
+# Install with: pip install -r requirements-voice.txt
+
+# Core dependencies
+numpy>=1.20.0
+
+# Audio recording
+pyaudio>=0.2.11
+
+# Wake word detection
+openwakeword>=0.5.0
+
+# Speech-to-text (faster than original whisper)
+faster-whisper>=0.10.0
+
+# Text-to-speech
+piper-tts>=1.2.0
+
+# Clipboard integration (also need xclip or xsel installed system-wide)
+# Run: sudo apt install xclip xsel xdotool
+
+# Optional: for GPU acceleration
+# torch>=2.0.0  # Uncomment if you have CUDA GPU

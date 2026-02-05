@@ -138,7 +138,32 @@ def run_command(args: Dict[str, Any], context: Dict[str, Any], execute: bool = F
     # Execute in tmux pane if TMUX_TARGET provided, otherwise run locally
     tmux_target = context.get('tmux_target')
     if tmux_target:
-        subprocess.run(["tmux", "send-keys", "-t", tmux_target, cmd, "Enter"])
+        # Prefer using the repository virtualenv for Python-related invocations that are
+        # sent to an interactive pane so that user-facing commands run in the same venv.
+        repo_root = os.path.dirname(__file__)
+        venv_bin = os.path.join(repo_root, '.venv', 'bin')
+        venv_python = os.path.join(venv_bin, 'python3')
+
+        def _rewrite_for_venv(c: str) -> str:
+            try:
+                parts = shlex.split(c)
+            except Exception:
+                return c
+            if not parts:
+                return c
+            head = parts[0]
+            if head in ('python', 'python3'):
+                parts[0] = venv_python
+                return ' '.join(shlex.quote(p) for p in parts)
+            if head in ('pip', 'pip3'):
+                parts[0] = os.path.join(venv_bin, 'pip')
+                return ' '.join(shlex.quote(p) for p in parts)
+            if head == 'pytest':
+                return ' '.join([shlex.quote(os.path.join(venv_bin, 'pytest'))] + [shlex.quote(p) for p in parts[1:]])
+            return c
+
+        send_cmd = _rewrite_for_venv(cmd)
+        subprocess.run(["tmux", "send-keys", "-t", tmux_target, send_cmd, "Enter"])
         # Allow time for command to run and output
         time.sleep(0.5)
         get_tmux_output = context.get('get_tmux_output')
@@ -851,57 +876,6 @@ def write_file(args: Dict[str, Any], context: Dict[str, Any], execute: bool = Fa
 
 
 @tool(
-    name="list_dir",
-    description="List the contents of a directory.",
-    parameters={
-        "type": "object",
-        "properties": {
-            "dir_path": {
-                "type": "string",
-                "description": "The absolute path to the directory to list."
-            }
-        },
-        "required": ["dir_path"]
-    },
-    examples=[
-        "list_dir({'dir_path': '/home/user'})",
-        "list_dir({'dir_path': '/tmp'})"
-    ],
-    usage="Use this to see what files and directories are in a given path."
-)
-def list_dir(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
-    dir_path = args.get('dir_path', '')
-    
-    if not dir_path:
-        return {'action': 'error', 'message': 'No directory path provided.'}
-    
-    if not execute:
-        return {'action': 'propose', 'proposal': f'List directory: {dir_path}'}
-    
-    try:
-        if not os.path.exists(dir_path):
-            return {'action': 'error', 'message': f'Directory does not exist: {dir_path}'}
-        
-        if not os.path.isdir(dir_path):
-            return {'action': 'error', 'message': f'Path is not a directory: {dir_path}'}
-        
-        entries = os.listdir(dir_path)
-        # Sort and indicate directories with /
-        result = []
-        for entry in sorted(entries):
-            full_path = os.path.join(dir_path, entry)
-            if os.path.isdir(full_path):
-                result.append(entry + '/')
-            else:
-                result.append(entry)
-        
-        output = '\n'.join(result)
-        return {'action': 'result', 'output': output}
-    except Exception as e:
-        return {'action': 'error', 'message': f'Failed to list directory: {e}'}
-
-
-@tool(
     name="create_dir",
     description="Create a new directory.",
     parameters={
@@ -1041,3 +1015,218 @@ def move_file(args: Dict[str, Any], context: Dict[str, Any], execute: bool = Fal
         return {'action': 'result', 'output': f'Successfully moved {source_path} to {dest_path}'}
     except Exception as e:
         return {'action': 'error', 'message': f'Failed to move: {e}'}
+
+
+# Voice control tools
+@tool(
+    name="voice_speak",
+    description="Speak text aloud using text-to-speech.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "The text to speak aloud."
+            }
+        },
+        "required": ["text"]
+    },
+    examples=[
+        "voice_speak({'text': 'Hello, how can I help you today?'})",
+        "voice_speak({'text': 'The task has been completed successfully.'})"
+    ],
+    usage="Use this to speak responses to the user using TTS."
+)
+def voice_speak(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    text = args.get('text', '')
+    if not text:
+        return {'action': 'error', 'message': 'No text provided.'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'Speak: {text[:100]}...'}
+    
+    try:
+        from voice import speak
+        speak(text, blocking=False)
+        return {'action': 'result', 'output': f'Speaking: {text}'}
+    except ImportError:
+        return {'action': 'error', 'message': 'Voice control module not available.'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'TTS error: {e}'}
+
+
+@tool(
+    name="voice_listen",
+    description="Listen for voice input and transcribe it to text.",
+    parameters={
+        "type": "object",
+        "properties": {},
+        "required": []
+    },
+    examples=[
+        "voice_listen({})"
+    ],
+    usage="Use this to get voice input from the user when they prefer speaking."
+)
+def voice_listen(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    if not execute:
+        return {'action': 'propose', 'proposal': 'Listen for voice input'}
+    
+    try:
+        from voice import listen
+        text = listen()
+        if text:
+            return {'action': 'result', 'output': f'User said: {text}'}
+        else:
+            return {'action': 'result', 'output': 'No speech detected.'}
+    except ImportError:
+        return {'action': 'error', 'message': 'Voice control module not available.'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'STT error: {e}'}
+
+
+@tool(
+    name="voice_toggle",
+    description="Toggle voice control features (TTS, STT, clipboard mode).",
+    parameters={
+        "type": "object",
+        "properties": {
+            "feature": {
+                "type": "string",
+                "description": "Feature to toggle: 'tts', 'stt', or 'clipboard'."
+            },
+            "enabled": {
+                "type": "boolean",
+                "description": "Set to true to enable, false to disable. Omit to toggle."
+            }
+        },
+        "required": ["feature"]
+    },
+    examples=[
+        "voice_toggle({'feature': 'tts', 'enabled': true})",
+        "voice_toggle({'feature': 'stt', 'enabled': false})",
+        "voice_toggle({'feature': 'clipboard'})"
+    ],
+    usage="Use this to control voice features like TTS, STT, and clipboard typing mode."
+)
+def voice_toggle(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    feature = args.get('feature', '').lower()
+    enabled = args.get('enabled')  # None means toggle
+    
+    if feature not in ['tts', 'stt', 'clipboard']:
+        return {'action': 'error', 'message': "Feature must be 'tts', 'stt', or 'clipboard'."}
+    
+    if not execute:
+        action = 'toggle' if enabled is None else ('enable' if enabled else 'disable')
+        return {'action': 'propose', 'proposal': f'{action.capitalize()} {feature.upper()}'}
+    
+    try:
+        from voice import toggle_stt, toggle_tts, toggle_clipboard_mode
+        
+        if feature == 'tts':
+            toggle_tts(enabled)
+        elif feature == 'stt':
+            toggle_stt(enabled)
+        elif feature == 'clipboard':
+            toggle_clipboard_mode(enabled)
+        
+        return {'action': 'result', 'output': f'{feature.upper()} toggled successfully.'}
+    except ImportError:
+        return {'action': 'error', 'message': 'Voice control module not available.'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Toggle error: {e}'}
+
+
+@tool(
+    name="clipboard_copy",
+    description="Copy text to the system clipboard.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "The text to copy to clipboard."
+            }
+        },
+        "required": ["text"]
+    },
+    examples=[
+        "clipboard_copy({'text': 'Hello World'})",
+        "clipboard_copy({'text': 'some code to copy'})"
+    ],
+    usage="Use this to copy text to the system clipboard for pasting elsewhere."
+)
+def clipboard_copy(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    text = args.get('text', '')
+    if not text:
+        return {'action': 'error', 'message': 'No text provided.'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'Copy to clipboard: {text[:50]}...'}
+    
+    try:
+        from voice import ClipboardManager
+        clipboard = ClipboardManager()
+        if clipboard.copy(text):
+            return {'action': 'result', 'output': 'Text copied to clipboard.'}
+        else:
+            return {'action': 'error', 'message': 'Failed to copy to clipboard.'}
+    except ImportError:
+        # Fallback to subprocess
+        try:
+            proc = subprocess.Popen(['xclip', '-selection', 'clipboard'], stdin=subprocess.PIPE)
+            proc.communicate(input=text.encode('utf-8'))
+            if proc.returncode == 0:
+                return {'action': 'result', 'output': 'Text copied to clipboard.'}
+            return {'action': 'error', 'message': 'xclip failed.'}
+        except Exception as e:
+            return {'action': 'error', 'message': f'Clipboard error: {e}'}
+    except Exception as e:
+        return {'action': 'error', 'message': f'Clipboard error: {e}'}
+
+
+@tool(
+    name="clipboard_type",
+    description="Type text at the current cursor position in any application using clipboard paste.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "The text to type at cursor position."
+            }
+        },
+        "required": ["text"]
+    },
+    examples=[
+        "clipboard_type({'text': 'Hello World'})",
+        "clipboard_type({'text': 'This will be typed where the cursor is.'})"
+    ],
+    usage="Use this to type text anywhere in the desktop environment."
+)
+def clipboard_type(args: Dict[str, Any], context: Dict[str, Any], execute: bool = False):
+    text = args.get('text', '')
+    if not text:
+        return {'action': 'error', 'message': 'No text provided.'}
+    
+    if not execute:
+        return {'action': 'propose', 'proposal': f'Type at cursor: {text[:50]}...'}
+    
+    try:
+        from voice import ClipboardManager
+        clipboard = ClipboardManager()
+        if clipboard.type_text(text):
+            return {'action': 'result', 'output': 'Text typed at cursor position.'}
+        else:
+            return {'action': 'error', 'message': 'Failed to type text.'}
+    except ImportError:
+        # Fallback to subprocess
+        try:
+            proc = subprocess.Popen(['xclip', '-selection', 'clipboard'], stdin=subprocess.PIPE)
+            proc.communicate(input=text.encode('utf-8'))
+            if proc.returncode == 0:
+                subprocess.run(['xdotool', 'key', 'ctrl+v'], check=True)
+                return {'action': 'result', 'output': 'Text typed at cursor position.'}
+            return {'action': 'error', 'message': 'Failed to type text.'}
+        except Exception as e:
+            return {'action': 'error', 'message': f'Type error: {e}'}

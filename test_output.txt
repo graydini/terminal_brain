@@ -1,0 +1,23 @@
+2026-02-04 04:20:15,945 - INFO - Loaded voice config from /home/graydenfisher/.terminal_brain_voice.json
+2026-02-04 04:20:15,983 - INFO - Using cached voice model: en_US-lessac-medium
+2026-02-04 04:20:17,229 - INFO - Text-to-speech initialized with piper voice: en_US-lessac-medium
+2026-02-04 04:20:17,529 - INFO - Loading Whisper model 'base.en' on cpu...
+2026-02-04 04:20:17,896 - INFO - HTTP Request: GET https://huggingface.co/api/models/Systran/faster-whisper-base.en/revision/main "HTTP/1.1 200 OK"
+2026-02-04 04:20:18,416 - INFO - Speech-to-text initialized
+======================================================================
+PIPER TTS + FASTER-WHISPER STT VALIDATION
+======================================================================
+
+This test proves:
+  1. Piper TTS can generate speech audio
+  2. Faster-Whisper STT can transcribe that audio
+  3. The transcription matches the input text
+
+[1/4] Initializing Piper TTS...
+✓ Piper TTS ready with voice: en_US-lessac-medium
+
+[2/4] Initializing Faster-Whisper STT...
+✓ Faster-Whisper STT ready
+
+[3/4] Generating speech for: "computer, what is the weather today?"
+✗ FAILED: Audio file was not created
